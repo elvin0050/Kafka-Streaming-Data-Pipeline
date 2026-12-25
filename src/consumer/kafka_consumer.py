@@ -8,17 +8,19 @@ from kafka import KafkaConsumer
 from dotenv import load_dotenv
 
 from src.consumer.event_validator import validate_event
-from src.database.db_connection import get_connection
 from src.database.postgres_sink import (
     process_event_transactionally,
     load_stream_state,
     save_dead_letter
 )
 from src.streaming.window_aggregator import TumblingWindowAggregator
+from src.monitoring.logger import get_logger
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env")
+
+logger = get_logger("KAFKA_CONSUMER")
 
 
 class SensorEventConsumer:
@@ -26,23 +28,33 @@ class SensorEventConsumer:
     def __init__(self):
         self.topic = os.getenv("KAFKA_TOPIC", "sensor-events")
 
-        self.consumer = KafkaConsumer(
-            self.topic,
-            bootstrap_servers=os.getenv(
-                "KAFKA_BOOTSTRAP_SERVERS",
-                "localhost:9092"
-            ),
-            group_id=os.getenv(
-                "KAFKA_GROUP_ID",
-                "sensor-consumer"
-            ),
-            enable_auto_commit=False,
-            auto_offset_reset="earliest",
-            key_deserializer=lambda key: (
-                key.decode("utf-8") if key else None
-            ),
-            value_deserializer=lambda value: value
-        )
+        try:
+            self.consumer = KafkaConsumer(
+                self.topic,
+                bootstrap_servers=os.getenv(
+                    "KAFKA_BOOTSTRAP_SERVERS",
+                    "localhost:9092"
+                ),
+                group_id=os.getenv(
+                    "KAFKA_GROUP_ID",
+                    "sensor-consumer"
+                ),
+                enable_auto_commit=False,
+                auto_offset_reset="earliest",
+                key_deserializer=lambda key: (
+                    key.decode("utf-8") if key else None
+                ),
+                value_deserializer=lambda value: value
+            )
+
+            logger.info(
+                "Kafka consumer connected. Topic: %s",
+                self.topic
+            )
+
+        except Exception:
+            logger.exception("Kafka consumer connection failed")
+            raise
 
         self.aggregator = TumblingWindowAggregator(
             window_seconds=int(
@@ -57,8 +69,9 @@ class SensorEventConsumer:
         saved_state = load_stream_state()
         self.aggregator.restore_state(saved_state)
 
-        print(
-            f"Restored windows: {len(saved_state['windows'])}"
+        logger.info(
+            "Restored windows: %s",
+            len(saved_state["windows"])
         )
 
     def process_message(self, raw_message):
@@ -72,6 +85,12 @@ class SensorEventConsumer:
                 raw_message.decode("utf-8", errors="replace"),
                 f"Invalid JSON: {error}"
             )
+
+            logger.warning(
+                "Malformed JSON sent to dead letter queue: %s",
+                error
+            )
+
             return "dead_letter"
 
         # Step 2: Validate event
@@ -79,6 +98,12 @@ class SensorEventConsumer:
 
         if not is_valid:
             save_dead_letter(event, reason)
+
+            logger.warning(
+                "Invalid event sent to dead letter queue: %s",
+                reason
+            )
+
             return "dead_letter"
 
         # Step 3: Save current aggregator state
@@ -97,13 +122,19 @@ class SensorEventConsumer:
             # Step 6: Restore state if event was a duplicate
             if status == "duplicate":
                 self.aggregator.restore_state(previous_state)
-                print(f"Duplicate event skipped: {event['event_id']}")
+
+                logger.warning(
+                    "Duplicate event skipped: %s",
+                    event["event_id"]
+                )
+
                 return "duplicate"
 
-            print(
-                f"Processed event: {event['event_id']} | "
-                f"Entity: {event['entity_id']} | "
-                f"Status: {result['status']}"
+            logger.info(
+                "Processed event: %s | Entity: %s | Status: %s",
+                event["event_id"],
+                event["entity_id"],
+                result["status"]
             )
 
             return status
@@ -111,11 +142,20 @@ class SensorEventConsumer:
         except Exception:
             # Roll back in-memory state if database operation fails
             self.aggregator.restore_state(previous_state)
+
+            logger.exception(
+                "Event processing failed: %s",
+                event.get("event_id", "unknown")
+            )
+
             raise
 
     def run(self):
 
-        print(f"Consumer listening to topic: {self.topic}")
+        logger.info(
+            "Consumer listening to topic: %s",
+            self.topic
+        )
 
         try:
             for message in self.consumer:
@@ -126,15 +166,18 @@ class SensorEventConsumer:
                     # Commit Kafka offset only after DB write succeeds
                     self.consumer.commit()
 
-                except Exception as error:
-                    print(f"Processing failed: {error}")
+                except Exception:
+                    logger.exception(
+                        "Message processing failed"
+                    )
                     raise
 
         except KeyboardInterrupt:
-            print("Consumer stopped by user.")
+            logger.info("Consumer stopped by user")
 
         finally:
             self.consumer.close()
+            logger.info("Kafka consumer closed")
 
 
 if __name__ == "__main__":
